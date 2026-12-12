@@ -323,26 +323,19 @@ function Apply-LocalPatch {
     try {
         Write-Host "Applying patch to source..."
 
-        # Use --reject to keep successful changes even if some hunks fail
-        # Failed hunks will be saved as .rej files
-        git apply --reject --whitespace=nowarn $patchPath
-        $exitCode = $LASTEXITCODE
-
-        if ($exitCode -ne 0) {
-            Write-Host "`nPatch partially applied (exit code: $exitCode)" -ForegroundColor Yellow
-
-            # Count .rej files to see what failed
-            $rejFiles = Get-ChildItem -Path . -Filter "*.rej" -Recurse -ErrorAction SilentlyContinue
-            if ($rejFiles) {
-                Write-Host "Failed to apply $($rejFiles.Count) hunk(s) - saved as .rej files" -ForegroundColor Yellow
-                Write-Host "This is expected for architecture-specific code (s390x, etc.)" -ForegroundColor Yellow
-            }
-
-            Write-Host "Successfully applied changes have been kept." -ForegroundColor Green
-            Write-Host "Continuing with build..." -ForegroundColor Cyan
-        } else {
-            Write-Success "Local patch applied successfully"
+        # A partially applied patch still builds, which silently produces a
+        # broken toolchain, so require a clean apply.
+        git apply --check --whitespace=nowarn $patchPath
+        if ($LASTEXITCODE -ne 0) {
+            throw "Patch does not apply cleanly to ${SourceDir}: $PatchFile"
         }
+
+        git apply --whitespace=nowarn $patchPath
+        if ($LASTEXITCODE -ne 0) {
+            throw "git apply failed for $PatchFile (exit code $LASTEXITCODE)"
+        }
+
+        Write-Success "Local patch applied successfully"
     } finally {
         Pop-Location
     }
@@ -702,7 +695,7 @@ try {
     # Apply-PRPatch -PRNumber 75048
     # Apply-PRPatch -PRNumber 69325
     # Apply-LocalPatch -PatchFile "b5154bd2ca19f98c7580e41eb4fc00113c79be1a.patch"
-    Apply-LocalPatch -PatchFile "69325.patch"
+    Apply-LocalPatch -PatchFile "75048.patch"
     
     # Build and package for each platform
     foreach ($platform in $Platforms) {
