@@ -198,28 +198,36 @@ function Get-LatestStableVersion {
 function Get-BootstrapGo {
     Write-Step "Downloading bootstrap Go runtime..."
     
-    if (Test-Path $BootstrapDir) {
+    $bootstrapExe = if ($IsWindows) { 'go/bin/go.exe' } else { 'go/bin/go' }
+    if (Test-Path (Join-Path $BootstrapDir $bootstrapExe)) {
         Write-Success "Bootstrap Go already exists at $BootstrapDir"
         return
     }
+    if (Test-Path $BootstrapDir) { Remove-Item $BootstrapDir -Recurse -Force }
 
-    # Detect architecture
-    $arch = if ([Environment]::Is64BitOperatingSystem) { "amd64" } else { "386" }
-    $os = "windows"
+    $arch = Get-HostArchitecture
+    $os = if ($IsWindows) { 'windows' } elseif ($IsMacOS) { 'darwin' } elseif ($IsLinux) { 'linux' } else { throw 'Unsupported host OS' }
     
     # Get latest stable version
     $latestVersion = Get-LatestStableVersion
     
-    $downloadUrl = "https://go.dev/dl/$latestVersion.$os-$arch.zip"
-    $zipPath = Join-Path $PSScriptRoot "go-bootstrap.zip"
+    $extension = if ($IsWindows) { 'zip' } else { 'tar.gz' }
+    $downloadUrl = "https://go.dev/dl/$latestVersion.$os-$arch.$extension"
+    $archivePath = Join-Path $PSScriptRoot "go-bootstrap.$extension"
     
     Write-Host "Downloading from: $downloadUrl"
-    Invoke-WebRequest -Uri $downloadUrl -OutFile $zipPath -UseBasicParsing
+    Invoke-WebRequest -Uri $downloadUrl -OutFile $archivePath -UseBasicParsing
     
     Write-Host "Extracting to: $BootstrapDir"
-    Expand-Archive -Path $zipPath -DestinationPath $BootstrapDir -Force
+    if ($IsWindows) {
+        Expand-Archive -Path $archivePath -DestinationPath $BootstrapDir -Force
+    } else {
+        New-Item -ItemType Directory -Path $BootstrapDir -Force | Out-Null
+        tar -xzf $archivePath -C $BootstrapDir
+        if ($LASTEXITCODE -ne 0) { throw "Bootstrap extraction failed with exit code $LASTEXITCODE" }
+    }
     
-    Remove-Item $zipPath -Force
+    Remove-Item $archivePath -Force
     Write-Success "Bootstrap Go downloaded and extracted"
 }
 
@@ -251,6 +259,7 @@ function Get-GoSource {
     } else {
         Write-Host "Cloning Go repository (version: $Version)..."
         git clone --depth 1 --branch $Version https://go.googlesource.com/go $SourceDir
+        if ($LASTEXITCODE -ne 0) { throw "Go source clone failed with exit code $LASTEXITCODE" }
         # git clone --branch $Version https://go.googlesource.com/go $SourceDir
         Write-Success "Go source cloned (version: $Version)"
     }
@@ -437,19 +446,21 @@ function Copy-GoOutput {
     
     $platformOutputDir = "$DestinationDirectory-$OS-$Arch"
     
-    # Use robocopy with /MIR to mirror source to destination
-    # This automatically handles cleanup of old files without needing to delete the directory
-    Write-Host "Using robocopy to mirror source (excluding .git)..."
-    if (Test-Path $platformOutputDir) {
-        Write-Host "Destination exists, will mirror and purge old files..."
-    }
-    $robocopyResult = robocopy $SourceDirectory $platformOutputDir /MIR /XD ".git" /R:1 /W:1 /NFL /NDL /NP
-    
-    # Robocopy exit codes: 0-7 are success (0=no change, 1=files copied, 2=extra files, etc.)
-    if ($LASTEXITCODE -le 7) {
-        Write-Success "Go ($OS/$Arch) copied to $platformOutputDir (excluded .git)"
+    if (-not $IsWindows) {
+        if (Test-Path $platformOutputDir) { Remove-Item $platformOutputDir -Recurse -Force }
+        New-Item -ItemType Directory -Path $platformOutputDir -Force | Out-Null
+        rsync -a --exclude=.git "$SourceDirectory/" "$platformOutputDir/"
+        if ($LASTEXITCODE -ne 0) { throw "rsync failed with exit code $LASTEXITCODE" }
     } else {
-        throw "Robocopy failed with exit code $LASTEXITCODE"
+        # Robocopy mirrors the source and excludes the repository metadata.
+        Write-Host "Using robocopy to mirror source (excluding .git)..."
+        $robocopyResult = robocopy $SourceDirectory $platformOutputDir /MIR /XD ".git" /R:1 /W:1 /NFL /NDL /NP
+        # Robocopy exit codes 0-7 indicate success.
+        if ($LASTEXITCODE -le 7) {
+            Write-Success "Go ($OS/$Arch) copied to $platformOutputDir (excluded .git)"
+        } else {
+            throw "Robocopy failed with exit code $LASTEXITCODE"
+        }
     }
     
     # Post-process for non-Windows builds
@@ -514,8 +525,9 @@ function Test-GoBuild {
         throw "Go executable not found: $goExe"
     }
     
-    if ($OS -eq "windows") {
+    if (($OS -eq 'windows' -and $IsWindows) -or ($OS -eq 'darwin' -and $IsMacOS) -or ($OS -eq 'linux' -and $IsLinux)) {
         $version = & $goExe version
+        if ($LASTEXITCODE -ne 0) { throw "Go version check failed with exit code $LASTEXITCODE" }
         Write-Host "Built version: $version"
     } else {
         Write-Host "Cross-compiled for $OS/$Arch (executable exists at: $goExe)"
@@ -545,7 +557,20 @@ function Package-Go {
     
     $platformOutputDir = "$OutputDirectory-$OS-$Architecture"
     
-    if ($OS -eq "linux") {
+    if ($OS -ne 'windows' -and -not $IsWindows) {
+        if (Test-Path $tarPath) { Remove-Item $tarPath -Force }
+        $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) "go-package-$([guid]::NewGuid())"
+        try {
+            New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+            /bin/cp -R $platformOutputDir (Join-Path $tempDir 'go')
+            if ($LASTEXITCODE -ne 0) { throw "Package copy failed with exit code $LASTEXITCODE" }
+            tar -czf $tarPath -C $tempDir go
+            if ($LASTEXITCODE -ne 0) { throw "Package creation failed with exit code $LASTEXITCODE" }
+            Write-Success "Go packaged successfully: $tarFileName"
+        } finally {
+            if (Test-Path $tempDir) { Remove-Item $tempDir -Recurse -Force }
+        }
+    } elseif ($OS -eq "linux") {
         if (Test-Path $tarPath) { Remove-Item $tarPath -Force }
         Write-Host "Creating tar.gz file: $tarFileName"
         
@@ -656,6 +681,15 @@ function Package-Go {
     }
 }
 
+function Get-HostArchitecture {
+    switch ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()) {
+        'X64' { return 'amd64' }
+        'X86' { return '386' }
+        'Arm64' { return 'arm64' }
+        default { throw 'Unsupported host architecture' }
+    }
+}
+
 # Main execution
 try {
     Write-Host @"
@@ -674,7 +708,7 @@ try {
     }
 
     # Detect architecture
-    $arch = if ([Environment]::Is64BitOperatingSystem) { "amd64" } else { "386" }
+    $arch = Get-HostArchitecture
 
     Write-Host "Configuration:"
     Write-Host "  Go Version: $GoVersion"
@@ -722,9 +756,10 @@ try {
     Write-Host "╚════════════════════════════════════════╝" -ForegroundColor Green
     Write-Host "`nBuilt packages:" -ForegroundColor Cyan
     foreach ($platform in $Platforms) {
-        $zipFileName = "go$($GoVersion -replace '^go', '').$platform-$arch.zip"
-        Write-Host "  ✓ $zipFileName" -ForegroundColor Green
+        $extension = if ($platform -eq 'linux' -or ($platform -eq 'darwin' -and -not $IsWindows)) { 'tar.gz' } else { 'zip' }
+        Write-Host "  ✓ go$($GoVersion -replace '^go', '').$platform-$arch.$extension" -ForegroundColor Green
     }
+    $global:LASTEXITCODE = 0
     
 } catch {
     Write-Host "`n╔════════════════════════════════════════╗" -ForegroundColor Red
