@@ -1550,7 +1550,7 @@ diff --git a/src/runtime/runtime1.go b/src/runtime/runtime1.go
 index 965ff8a..5a7c996 100644
 --- a/src/runtime/runtime1.go
 +++ b/src/runtime/runtime1.go
-@@ -74,6 +74,13 @@ func goargs() {
+@@ -74,6 +74,15 @@ func goargs() {
  	if GOOS == "windows" {
  		return
  	}
@@ -1558,7 +1558,9 @@ index 965ff8a..5a7c996 100644
 +		// In library/archive mode, argc/argv may contain garbage.
 +		// The library does not own the process arguments.
 +		// See go.dev/issue/13492.
-+		argslice = make([]string, 0)
++		// Keep one (empty) entry: packages such as spf13/pflag index
++		// os.Args[0] during init even when the process args are unusable.
++		argslice = []string{""}
 +		return
 +	}
  	argslice = make([]string, argc)
